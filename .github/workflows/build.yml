@@ -20,7 +20,7 @@ jobs:
             -miphoneos-version-min=15.0 -dynamiclib \
             -install_name @executable_path/Frameworks/GlassClient.dylib \
             -framework UIKit -framework Foundation -framework QuartzCore \
-            -Isrc -o out/GlassClient.dylib src/Overlay.mm
+            -I. -o out/GlassClient.dylib Overlay.mm
 
       - uses: actions/upload-artifact@v4
         with:
