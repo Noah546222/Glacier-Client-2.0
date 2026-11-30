@@ -440,9 +440,8 @@ static const CGFloat kHeaderH = 46;
     }
     for (NSString* n in names) {
         UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(10, y, w - 20, 34);
+        b.frame = CGRectMake(18, y, w - 28, 34);
         b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        b.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
         b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
         [b setTitle:n forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -471,7 +470,7 @@ static const CGFloat kHeaderH = 46;
     f.returnKeyType = UIReturnKeyDone;
     f.text = _cfgName;
     f.delegate = self;
-    [f addAction:[UIAction actionWithHandler:^(UIAction* a) { ws->_cfgName = ((UITextField*)a.sender).text ?: @""; }]
+    [f addAction:[UIAction actionWithHandler:^(UIAction* a) { OverlayVC* s = ws; if (s) s->_cfgName = ((UITextField*)a.sender).text ?: @""; }]
         forControlEvents:UIControlEventEditingChanged];
     [host addSubview:f];
     y += 52;
