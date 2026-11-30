@@ -19,7 +19,7 @@ jobs:
           xcrun -sdk iphoneos clang++ -arch arm64 -std=c++20 -fobjc-arc -O2 \
             -miphoneos-version-min=15.0 -dynamiclib \
             -install_name @executable_path/Frameworks/GlassClient.dylib \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             -I. -o out/GlassClient.dylib Overlay.mm
 
       - uses: actions/upload-artifact@v4
