@@ -298,9 +298,8 @@ static UIView* MakeListSetting(NSString* moduleName, const RemoteValue& v, CGFlo
         UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
         [b setTitle:@(v.options[i].c_str()) forState:UIControlStateNormal];
-        b.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
         [b sizeToFit];
-        CGFloat bw = b.bounds.size.width + 20;
+        CGFloat bw = b.bounds.size.width + 20;  // extra width stands in for the old left/right padding
         if (x + bw > 16 + rowW && x > 16) { x = 16; y += lineH + 4; }
         b.frame = CGRectMake(x, y, bw, 26);
         b.layer.cornerRadius = 9;
@@ -654,17 +653,17 @@ static const CGFloat kHeaderH = 46;
         return (UIView*)f;
     };
 
-    UIView* hostField = field(@"Relay host or IP, e.g. 192.168.1.20", _hostField, ^(NSString* t) { ws->_hostField = t; });
+    UIView* hostField = field(@"Relay host or IP, e.g. 192.168.1.20", _hostField, ^(NSString* t) { OverlayVC* s = ws; if (s) s->_hostField = t; });
     hostField.frame = CGRectMake(12, y, w - 24, 42);
     [host addSubview:hostField];
     y += 50;
 
-    UIView* portField = field(@"Port (default 19140)", _portField, ^(NSString* t) { ws->_portField = t; });
+    UIView* portField = field(@"Port (default 19140)", _portField, ^(NSString* t) { OverlayVC* s = ws; if (s) s->_portField = t; });
     portField.frame = CGRectMake(12, y, w - 24, 42);
     [host addSubview:portField];
     y += 50;
 
-    UIView* tokenField = field(@"Token (printed by the relay on start)", _tokenField, ^(NSString* t) { ws->_tokenField = t; });
+    UIView* tokenField = field(@"Token (printed by the relay on start)", _tokenField, ^(NSString* t) { OverlayVC* s = ws; if (s) s->_tokenField = t; });
     tokenField.frame = CGRectMake(12, y, w - 24, 42);
     [host addSubview:tokenField];
     y += 50;
