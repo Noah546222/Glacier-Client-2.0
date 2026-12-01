@@ -13,16 +13,16 @@ jobs:
       - name: Show SDK
         run: xcrun -sdk iphoneos --show-sdk-version
 
-      - name: Compile GlassClient.dylib
+      - name: Compile GlacierClient.dylib
         run: |
           mkdir -p out
           xcrun -sdk iphoneos clang++ -arch arm64 -std=c++20 -fobjc-arc -O2 \
             -miphoneos-version-min=15.0 -dynamiclib \
-            -install_name @executable_path/Frameworks/GlassClient.dylib \
+            -install_name @executable_path/Frameworks/GlacierClient.dylib \
             -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -I. -o out/GlassClient.dylib Overlay.mm
+            -I. -o out/GlacierClient.dylib Overlay.mm
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GlassClient-dylib
-          path: out/GlassClient.dylib
+          name: GlacierClient-dylib
+          path: out/GlacierClient.dylib
