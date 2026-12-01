@@ -1,16 +1,25 @@
 // Glacier Client overlay. Build with the iOS 26 SDK (UIGlassEffect); older OS versions fall back to blur.
 // Layout: one glass card per category, no backing panel, soft colored glows behind the cards.
+//
+// This overlay no longer reads game memory or needs build-dependent offsets: every module it shows is
+// fetched live from the ProtoHax relay's RemoteControl HTTP API (GET /state, POST /toggle, POST /value)
+// described in protohax-pvp/src/.../remote/RemoteControl.kt. BuildConfig.h is unused now and can be
+// deleted from the repo; this file no longer includes it.
 #import <UIKit/UIKit.h>
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <string>
+#include <vector>
 
-#include "BuildConfig.h"
-
-static NSString* const kFabX   = @"gc.fab.x";
-static NSString* const kFabY   = @"gc.fab.y";
-static NSString* const kAccent = @"gc.accent";
+static NSString* const kFabX    = @"gc.fab.x";
+static NSString* const kFabY    = @"gc.fab.y";
+static NSString* const kAccent  = @"gc.accent";
+static NSString* const kHost    = @"gc.relay.host";
+static NSString* const kPort    = @"gc.relay.port";
+static NSString* const kToken   = @"gc.relay.token";
 
 static NSArray<UIColor*>* ThemeColors(void) {
     // Index 0 is the default accent: blue.
@@ -43,62 +52,162 @@ static UIVisualEffectView* MakeGlass(CGFloat radius) {
     return v;
 }
 
-// ------------------------------------------------------------------ config files
-static NSString* ConfigDir(void) {
-    NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString* dir = [docs stringByAppendingPathComponent:@"GlacierClient/configs"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return dir;
-}
-static NSString* SafeName(NSString* s) {
-    NSString* t = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    if (t.length == 0 || t.length > 32) return nil;
-    NSCharacterSet* ok = [NSCharacterSet characterSetWithCharactersInString:
-        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_"];
-    return [t rangeOfCharacterFromSet:ok.invertedSet].location == NSNotFound ? t : nil;
-}
-static NSString* SettingKey(Module* m, Setting* s) { return [NSString stringWithFormat:@"%s.%s", m->name, s->name]; }
+// ------------------------------------------------------------------ remote module model
+// Mirrors RemoteControl.kt's JSON shapes. Nothing here is a game value: it is whatever the relay reports.
+struct RemoteValue {
+    std::string name;
+    std::string type;  // "bool" | "float" | "int" | "range" | "list" | "string" | "unsupported"
+    bool boolVal = false;
+    float floatVal = 0, minVal = 0, maxVal = 1;
+    int intVal = 0, intMin = 0, intMax = 0;
+    int rangeMin = 0, rangeMax = 0;
+    std::string listVal;
+    std::vector<std::string> options;
+    bool visible = true;
+};
+struct RemoteModule {
+    std::string name;
+    std::string category;  // "Combat" | "Movement" | "Player" | "Render" | "Other", from CheatCategory
+    bool state = false;
+    bool canToggle = true;
+    std::vector<RemoteValue> values;
+};
 
-static NSArray<NSString*>* ListConfigs(void) {
-    NSMutableArray* out = [NSMutableArray array];
-    for (NSString* f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:ConfigDir() error:nil] ?: @[])
-        if ([f.pathExtension isEqualToString:@"json"]) [out addObject:f.stringByDeletingPathExtension];
-    return [out sortedArrayUsingSelector:@selector(compare:)];
+// ------------------------------------------------------------------ relay client
+@interface RelayClient : NSObject
+@property(nonatomic, copy) NSString* host;
+@property(nonatomic, assign) NSInteger port;
+@property(nonatomic, copy) NSString* token;
+@property(nonatomic, readonly) BOOL connected;
+@property(nonatomic, copy, nullable) NSString* lastError;
+- (void)start;
+- (void)stop;
+- (std::vector<RemoteModule>)snapshot;
+- (void)toggleModule:(NSString*)name state:(BOOL)state;
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName number:(double)number;
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName string:(NSString*)string;
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName rangeMin:(int)lo max:(int)hi;
+@end
+
+@implementation RelayClient {
+    NSURLSession* _session;
+    NSTimer* _timer;
+    std::mutex _mutex;
+    std::vector<RemoteModule> _modules;
 }
-static BOOL SaveConfig(NSString* rawName) {
-    NSString* name = SafeName(rawName);
-    if (!name) return NO;
-    NSMutableDictionary *mods = [NSMutableDictionary dictionary], *sets = [NSMutableDictionary dictionary];
-    for (Module* m : Modules()) {
-        mods[@(m->name)] = @(m->enabled.load());
-        for (Setting* s : m->settings)
-            sets[SettingKey(m, s)] = s->kind == Setting::Kind::Slider ? @(s->value.load()) : @(s->index.load());
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 3.0;
+        _session = [NSURLSession sessionWithConfiguration:cfg];
     }
-    NSData* data = [NSJSONSerialization dataWithJSONObject:@{@"modules": mods, @"settings": sets}
-                                                   options:NSJSONWritingPrettyPrinted error:nil];
-    return data && [data writeToFile:[ConfigDir() stringByAppendingPathComponent:[name stringByAppendingString:@".json"]]
-                          atomically:YES];
+    return self;
 }
-static BOOL LoadConfig(NSString* name) {
-    NSData* data = [NSData dataWithContentsOfFile:
-        [ConfigDir() stringByAppendingPathComponent:[name stringByAppendingString:@".json"]]];
-    NSDictionary* d = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (![d isKindOfClass:NSDictionary.class]) return NO;
-    NSDictionary *mods = d[@"modules"], *sets = d[@"settings"];
-    if (![mods isKindOfClass:NSDictionary.class] || ![sets isKindOfClass:NSDictionary.class]) return NO;
-    for (Module* m : Modules()) {
-        NSNumber* n = mods[@(m->name)];
-        // A locked module can never be switched on from a file.
-        m->enabled = ([n isKindOfClass:NSNumber.class] && n.boolValue && cfg::MissingNeeds(m->needs).empty());
-        for (Setting* s : m->settings) {
-            NSNumber* v = sets[SettingKey(m, s)];
-            if (![v isKindOfClass:NSNumber.class] || !std::isfinite(v.doubleValue)) continue;
-            if (s->kind == Setting::Kind::Slider) s->value = std::min(std::max(v.floatValue, s->min), s->max);
-            else s->index = std::min(std::max(v.intValue, 0), (int)s->options.size() - 1);
+
+- (NSString*)baseURL { return [NSString stringWithFormat:@"http://%@:%ld", self.host ?: @"", (long)self.port]; }
+
+- (NSMutableURLRequest*)requestFor:(NSString*)path {
+    NSURL* url = [NSURL URLWithString:[self.baseURL stringByAppendingString:path]];
+    NSMutableURLRequest* r = [NSMutableURLRequest requestWithURL:url];
+    [r setValue:self.token ?: @"" forHTTPHeaderField:@"X-Token"];
+    return r;
+}
+
+- (void)start {
+    [self stop];
+    [self poll];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t) { [self poll]; }];
+}
+- (void)stop {
+    [_timer invalidate];
+    _timer = nil;
+}
+
+- (void)poll {
+    NSMutableURLRequest* req = [self requestFor:@"/state"];
+    [[_session dataTaskWithRequest:req completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+        if (err) { self->_connected = NO; self.lastError = err.localizedDescription; return; }
+        NSInteger code = [(NSHTTPURLResponse*)resp statusCode];
+        NSDictionary* json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (code != 200 || ![json isKindOfClass:NSDictionary.class]) {
+            self->_connected = NO;
+            NSString* e = [json isKindOfClass:NSDictionary.class] ? json[@"error"] : nil;
+            self.lastError = e ?: [NSString stringWithFormat:@"HTTP %ld", (long)code];
+            return;
         }
-    }
-    return YES;
+        std::vector<RemoteModule> parsed;
+        for (NSDictionary* md in json[@"modules"] ?: @[]) {
+            if (![md isKindOfClass:NSDictionary.class]) continue;
+            RemoteModule m;
+            m.name = [md[@"name"] ?: @"" UTF8String];
+            m.category = [md[@"category"] ?: @"" UTF8String];
+            m.state = [md[@"state"] boolValue];
+            m.canToggle = md[@"canToggle"] == nil || [md[@"canToggle"] boolValue];
+            for (NSDictionary* vd in md[@"values"] ?: @[]) {
+                if (![vd isKindOfClass:NSDictionary.class]) continue;
+                RemoteValue v;
+                v.name = [vd[@"name"] ?: @"" UTF8String];
+                v.type = [vd[@"type"] ?: @"" UTF8String];
+                v.visible = vd[@"visible"] == nil || [vd[@"visible"] boolValue];
+                if (v.type == "bool") v.boolVal = [vd[@"value"] boolValue];
+                else if (v.type == "float") {
+                    v.floatVal = [vd[@"value"] floatValue]; v.minVal = [vd[@"min"] floatValue]; v.maxVal = [vd[@"max"] floatValue];
+                } else if (v.type == "int") {
+                    v.intVal = [vd[@"value"] intValue]; v.intMin = [vd[@"min"] intValue]; v.intMax = [vd[@"max"] intValue];
+                } else if (v.type == "range") {
+                    NSDictionary* rv = vd[@"value"];
+                    v.rangeMin = [rv[@"min"] intValue]; v.rangeMax = [rv[@"max"] intValue];
+                    v.intMin = [vd[@"min"] intValue]; v.intMax = [vd[@"max"] intValue];
+                } else if (v.type == "list") {
+                    v.listVal = [vd[@"value"] ?: @"" UTF8String];
+                    for (NSString* o in vd[@"options"] ?: @[]) v.options.push_back([o UTF8String]);
+                } else if (v.type == "string") {
+                    v.listVal = [vd[@"value"] ?: @"" UTF8String];
+                }
+                m.values.push_back(v);
+            }
+            parsed.push_back(m);
+        }
+        {
+            std::lock_guard<std::mutex> lock(self->_mutex);
+            self->_modules = parsed;
+        }
+        self->_connected = YES;
+        self.lastError = nil;
+    }] resume];
 }
+
+- (std::vector<RemoteModule>)snapshot {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _modules;
+}
+
+- (void)postPath:(NSString*)path body:(NSDictionary*)body {
+    NSMutableURLRequest* req = [self requestFor:path];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    [[_session dataTaskWithRequest:req completionHandler:^(NSData* d, NSURLResponse* r, NSError* e) {
+        if (!e) [self poll];  // refresh the real state right after a change lands
+    }] resume];
+}
+
+- (void)toggleModule:(NSString*)name state:(BOOL)state {
+    [self postPath:@"/toggle" body:@{@"module": name, @"state": @(state)}];
+}
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName number:(double)number {
+    [self postPath:@"/value" body:@{@"module": moduleName, @"name": valueName, @"set": @(number)}];
+}
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName string:(NSString*)string {
+    [self postPath:@"/value" body:@{@"module": moduleName, @"name": valueName, @"set": string}];
+}
+- (void)setValue:(NSString*)moduleName valueName:(NSString*)valueName rangeMin:(int)lo max:(int)hi {
+    [self postPath:@"/value" body:@{@"module": moduleName, @"name": valueName, @"set": @{@"min": @(lo), @"max": @(hi)}}];
+}
+@end
+
+static RelayClient* gRelay;
 
 // ------------------------------------------------------------------ setting widgets
 static void StyleChip(UIButton* b, BOOL on) {
@@ -106,63 +215,126 @@ static void StyleChip(UIButton* b, BOOL on) {
     [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
 }
 
-static UIView* MakeSliderSetting(Setting* s, CGFloat w) {
-    UIView* v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 52)];
+static UIView* MakeFloatSetting(NSString* moduleName, const RemoteValue& v, CGFloat w) {
+    UIView* view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 52)];
     UILabel* n = [[UILabel alloc] initWithFrame:CGRectMake(16, 4, w - 90, 20)];
-    n.text = @(s->name);
+    n.text = @(v.name.c_str());
     n.font = [UIFont systemFontOfSize:13];
     n.textColor = [UIColor colorWithWhite:1 alpha:0.85];
     UILabel* val = [[UILabel alloc] initWithFrame:CGRectMake(w - 76, 4, 60, 20)];
     val.textAlignment = NSTextAlignmentRight;
     val.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
     val.textColor = [UIColor colorWithWhite:1 alpha:0.85];
-    val.text = [NSString stringWithFormat:@"%.1f", s->value.load()];
+    val.text = [NSString stringWithFormat:@"%.2f", v.floatVal];
     UISlider* sl = [[UISlider alloc] initWithFrame:CGRectMake(14, 26, w - 28, 22)];
-    sl.minimumValue = s->min;
-    sl.maximumValue = s->max;
-    sl.value = s->value.load();
+    sl.minimumValue = v.minVal;
+    sl.maximumValue = v.maxVal;
+    sl.value = v.floatVal;
     sl.minimumTrackTintColor = Accent();
     sl.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
     sl.thumbTintColor = UIColor.whiteColor;
+    NSString* vName = @(v.name.c_str());
     [sl addAction:[UIAction actionWithHandler:^(UIAction* a) {
         float x = ((UISlider*)a.sender).value;
-        s->value = x;
-        val.text = [NSString stringWithFormat:@"%.1f", x];
+        val.text = [NSString stringWithFormat:@"%.2f", x];
+        [gRelay setValue:moduleName valueName:vName number:x];
     }] forControlEvents:UIControlEventValueChanged];
-    [v addSubview:n]; [v addSubview:val]; [v addSubview:sl];
-    return v;
+    [view addSubview:n]; [view addSubview:val]; [view addSubview:sl];
+    return view;
 }
 
-static UIView* MakeModeSetting(Setting* s, CGFloat w) {
-    UIView* v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 42)];
-    CGFloat x = 16;
-    for (size_t i = 0; i < s->options.size(); ++i) {
+static UIView* MakeIntSetting(NSString* moduleName, const RemoteValue& v, CGFloat w) {
+    UIView* view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 52)];
+    UILabel* n = [[UILabel alloc] initWithFrame:CGRectMake(16, 4, w - 90, 20)];
+    n.text = @(v.name.c_str());
+    n.font = [UIFont systemFontOfSize:13];
+    n.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+    UILabel* val = [[UILabel alloc] initWithFrame:CGRectMake(w - 76, 4, 60, 20)];
+    val.textAlignment = NSTextAlignmentRight;
+    val.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    val.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+    val.text = [NSString stringWithFormat:@"%d", v.intVal];
+    UISlider* sl = [[UISlider alloc] initWithFrame:CGRectMake(14, 26, w - 28, 22)];
+    sl.minimumValue = v.intMin;
+    sl.maximumValue = v.intMax;
+    sl.value = v.intVal;
+    sl.minimumTrackTintColor = Accent();
+    sl.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
+    sl.thumbTintColor = UIColor.whiteColor;
+    NSString* vName = @(v.name.c_str());
+    [sl addAction:[UIAction actionWithHandler:^(UIAction* a) {
+        int x = (int)std::round(((UISlider*)a.sender).value);
+        val.text = [NSString stringWithFormat:@"%d", x];
+        [gRelay setValue:moduleName valueName:vName number:x];
+    }] forControlEvents:UIControlEventValueChanged];
+    [view addSubview:n]; [view addSubview:val]; [view addSubview:sl];
+    return view;
+}
+
+static UIView* MakeBoolSetting(NSString* moduleName, const RemoteValue& v, CGFloat w) {
+    UIView* view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 32)];
+    UILabel* n = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, w - 70, 32)];
+    n.text = @(v.name.c_str());
+    n.font = [UIFont systemFontOfSize:13];
+    n.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+    UISwitch* sw = [UISwitch new];
+    sw.transform = CGAffineTransformMakeScale(0.7, 0.7);
+    sw.center = CGPointMake(w - 32, 16);
+    sw.onTintColor = Accent();
+    sw.on = v.boolVal;
+    NSString* vName = @(v.name.c_str());
+    [sw addAction:[UIAction actionWithHandler:^(UIAction* a) {
+        [gRelay setValue:moduleName valueName:vName number:((UISwitch*)a.sender).isOn ? 1 : 0];
+    }] forControlEvents:UIControlEventValueChanged];
+    [view addSubview:n]; [view addSubview:sw];
+    return view;
+}
+
+static UIView* MakeListSetting(NSString* moduleName, const RemoteValue& v, CGFloat w) {
+    CGFloat x = 16, y = 5, lineH = 28, rowW = w - 32;
+    NSMutableArray* buttons = [NSMutableArray array];
+    NSString* vName = @(v.name.c_str());
+    for (size_t i = 0; i < v.options.size(); ++i) {
         UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        [b setTitle:@(s->options[i]) forState:UIControlStateNormal];
+        [b setTitle:@(v.options[i].c_str()) forState:UIControlStateNormal];
+        b.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
         [b sizeToFit];
-        b.frame = CGRectMake(x, 5, b.bounds.size.width + 20, 28);
+        CGFloat bw = b.bounds.size.width + 20;
+        if (x + bw > 16 + rowW && x > 16) { x = 16; y += lineH + 4; }
+        b.frame = CGRectMake(x, y, bw, 26);
         b.layer.cornerRadius = 9;
         b.tag = (NSInteger)i;
-        StyleChip(b, (int)i == s->index.load());
+        StyleChip(b, v.options[i] == v.listVal);
+        [buttons addObject:b];
+        x += bw + 6;
+    }
+    UIView* view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, y + lineH + 6)];
+    for (NSUInteger i = 0; i < buttons.count; ++i) {
+        UIButton* b = buttons[i];
         [b addAction:[UIAction actionWithHandler:^(UIAction* a) {
             UIButton* me = (UIButton*)a.sender;
-            s->index = (int)me.tag;
-            for (UIView* sv in me.superview.subviews)
-                if ([sv isKindOfClass:UIButton.class]) StyleChip((UIButton*)sv, sv.tag == me.tag);
+            [gRelay setValue:moduleName valueName:vName string:[me titleForState:UIControlStateNormal]];
+            for (UIButton* sibling in buttons) StyleChip(sibling, sibling == me);
         }] forControlEvents:UIControlEventTouchUpInside];
-        [v addSubview:b];
-        x += b.bounds.size.width + 6;
+        [view addSubview:b];
     }
-    return v;
+    return view;
 }
 
-static UIView* MakeModuleRow(Module* m, CGFloat w, void (^status)(NSString*), void (^reload)(void)) {
+static UIView* MakeSettingView(NSString* moduleName, const RemoteValue& v, CGFloat w) {
+    if (v.type == "float") return MakeFloatSetting(moduleName, v, w);
+    if (v.type == "int") return MakeIntSetting(moduleName, v, w);
+    if (v.type == "bool") return MakeBoolSetting(moduleName, v, w);
+    if (v.type == "list") return MakeListSetting(moduleName, v, w);
+    return [[UIView alloc] initWithFrame:CGRectZero];  // range/string settings aren't surfaced in the UI yet
+}
+
+static UIView* MakeModuleRow(const RemoteModule& m, CGFloat w, void (^reload)(void)) {
     UIView* row = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 38)];
-    NSString* key = @(m->name);
+    NSString* key = @(m.name.c_str());
     BOOL open = [gExpanded containsObject:key];
-    std::string missing = cfg::MissingNeeds(m->needs);
-    BOOL gated = !missing.empty();
+    BOOL hasSettings = !m.values.empty();
 
     if (open) {
         UIView* bg = [[UIView alloc] initWithFrame:CGRectMake(6, 1, w - 12, 36)];
@@ -174,20 +346,12 @@ static UIView* MakeModuleRow(Module* m, CGFloat w, void (^status)(NSString*), vo
     UILabel* l = [UILabel new];
     l.text = key;
     l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    l.textColor = [UIColor colorWithWhite:1 alpha:gated ? 0.38 : 0.95];
+    l.textColor = [UIColor colorWithWhite:1 alpha:m.canToggle ? 0.95 : 0.4];
     [l sizeToFit];
     l.frame = CGRectMake(16, 0, MIN(l.bounds.size.width, w - 110), 38);
     [row addSubview:l];
 
-    if (gated) {
-        NSString* msg = [NSString stringWithFormat:@"%@ locked, unset: %s", key, missing.c_str()];
-        UIButton* hit = [UIButton buttonWithType:UIButtonTypeCustom];
-        hit.frame = CGRectMake(0, 0, w - 70, 38);
-        [hit addAction:[UIAction actionWithHandler:^(UIAction*) { status(msg); }]
-            forControlEvents:UIControlEventTouchUpInside];
-        [row addSubview:hit];
-    }
-    if (!m->settings.empty()) {
+    if (hasSettings) {
         UIButton* gear = [UIButton buttonWithType:UIButtonTypeCustom];
         gear.frame = CGRectMake(CGRectGetMaxX(l.frame) + 2, 5, 28, 28);
         UIImage* img = [UIImage systemImageNamed:@"gearshape"
@@ -204,31 +368,47 @@ static UIView* MakeModuleRow(Module* m, CGFloat w, void (^status)(NSString*), vo
     sw.transform = CGAffineTransformMakeScale(0.78, 0.78);
     sw.center = CGPointMake(w - 38, 19);
     sw.onTintColor = Accent();
-    sw.on = m->enabled.load() && !gated;
-    sw.enabled = !gated;
-    [sw addAction:[UIAction actionWithHandler:^(UIAction* a) { m->enabled = ((UISwitch*)a.sender).isOn; }]
-        forControlEvents:UIControlEventValueChanged];
+    sw.on = m.state;
+    sw.enabled = m.canToggle;
+    [sw addAction:[UIAction actionWithHandler:^(UIAction* a) {
+        [gRelay toggleModule:key state:((UISwitch*)a.sender).isOn];
+    }] forControlEvents:UIControlEventValueChanged];
     [row addSubview:sw];
     return row;
 }
 
-static CGFloat BuildModuleRows(UIView* host, CGFloat w, NSInteger cat,
-                               void (^status)(NSString*), void (^reload)(void)) {
+static CGFloat BuildModuleRows(UIView* host, CGFloat w, NSString* category, void (^reload)(void)) {
     CGFloat y = 6;
-    for (Module* m : Modules()) {
-        if ((NSInteger)m->category != cat) continue;
-        UIView* r = MakeModuleRow(m, w, status, reload);
+    std::vector<RemoteModule> snapshot = [gRelay snapshot];
+    bool any = false;
+    for (const RemoteModule& m : snapshot) {
+        if (![category isEqualToString:@(m.category.c_str())]) continue;
+        any = true;
+        UIView* r = MakeModuleRow(m, w, reload);
         r.frame = CGRectMake(0, y, w, 38);
         [host addSubview:r];
         y += 38;
-        if ([gExpanded containsObject:@(m->name)]) {
-            for (Setting* s : m->settings) {
-                UIView* sv = s->kind == Setting::Kind::Slider ? MakeSliderSetting(s, w) : MakeModeSetting(s, w);
+        if ([gExpanded containsObject:@(m.name.c_str())]) {
+            for (const RemoteValue& v : m.values) {
+                if (!v.visible) continue;
+                NSString* mName = @(m.name.c_str());
+                UIView* sv = MakeSettingView(mName, v, w);
+                if (sv.bounds.size.height <= 0) continue;
                 sv.frame = CGRectMake(0, y, w, sv.bounds.size.height);
                 [host addSubview:sv];
                 y += sv.bounds.size.height;
             }
         }
+    }
+    if (!any) {
+        UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 40)];
+        l.numberOfLines = 0;
+        l.font = [UIFont systemFontOfSize:13];
+        l.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+        l.text = gRelay.connected ? @"The relay reports no modules in this category."
+                                   : @"Not connected to the relay. Open the Connection card.";
+        [host addSubview:l];
+        y += 46;
     }
     return y + 8;
 }
@@ -342,9 +522,12 @@ static const CGFloat kHeaderH = 46;
     UIButton* _fab;
     UIImageView* _fabIcon;
     NSMutableArray<CardView*>* _cards;
-    NSString* _cfgName;
+    NSString* _hostField;
+    NSString* _portField;
+    NSString* _tokenField;
     CGFloat _colW, _maxH;
     BOOL _open, _fabPlaced;
+    NSTimer* _refreshTimer;
 }
 
 - (void)viewDidLoad {
@@ -352,8 +535,18 @@ static const CGFloat kHeaderH = 46;
     self.view.backgroundColor = UIColor.clearColor;
     gExpanded = [NSMutableSet set];
     gAccentIndex = [NSUserDefaults.standardUserDefaults integerForKey:kAccent];
-    _cfgName = @"";
     _cards = [NSMutableArray array];
+
+    NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+    _hostField = [d stringForKey:kHost] ?: @"";
+    _portField = [d objectForKey:kPort] ? [NSString stringWithFormat:@"%ld", (long)[d integerForKey:kPort]] : @"19140";
+    _tokenField = [d stringForKey:kToken] ?: @"";
+
+    gRelay = [RelayClient new];
+    gRelay.host = _hostField;
+    gRelay.port = _portField.integerValue;
+    gRelay.token = _tokenField;
+    if (_hostField.length > 0) [gRelay start];
 
     _stage = [UIView new];
     _stage.hidden = YES;
@@ -402,12 +595,17 @@ static const CGFloat kHeaderH = 46;
     [_fab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
     [self.view addSubview:_fab];
+
+    // While the menu is open, pull the relay's module list into the cards every second.
+    _refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t) {
+        if (self->_open) { [self reloadAll]; [self refreshStatus]; }
+    }];
 }
 
 - (void)applyGlowColors {
     NSArray<UIColor*>* c = @[[Accent() colorWithAlphaComponent:0.55],
-                             [UIColor colorWithRed:0.10 green:0.65 blue:0.75 alpha:0.45],
-                             [UIColor colorWithRed:0.85 green:0.30 blue:0.50 alpha:0.42]];
+                             [UIColor colorWithRed:0.20 green:0.55 blue:0.85 alpha:0.40],
+                             [UIColor colorWithRed:0.45 green:0.30 blue:0.90 alpha:0.35]];
     for (int i = 0; i < 3; ++i)
         _glows[i].colors = @[(id)c[i].CGColor, (id)[c[i] colorWithAlphaComponent:0].CGColor];
 }
@@ -421,81 +619,91 @@ static const CGFloat kHeaderH = 46;
 
 - (void)setStatus:(NSString*)s { _status.text = s; }
 - (void)refreshStatus {
-    size_t locked = 0;
-    for (Module* m : Modules()) if (!cfg::MissingNeeds(m->needs).empty()) ++locked;
-    _status.text = [NSString stringWithFormat:@"%s | build %s | %zu/%zu locked, tap a locked row for details",
-                    cfg::ImageStatus().c_str(), cfg::Config().gameVersion, locked, Modules().size()];
+    if (!gRelay.connected) {
+        _status.text = [NSString stringWithFormat:@"Glacier Client | relay: not connected%@",
+            gRelay.lastError ? [@" — " stringByAppendingString:gRelay.lastError] : @""];
+        return;
+    }
+    size_t count = [gRelay snapshot].size();
+    _status.text = [NSString stringWithFormat:@"Glacier Client | relay connected | %zu modules", count];
 }
 
-- (CGFloat)buildConfigs:(UIView*)host width:(CGFloat)w {
+- (CGFloat)buildConnection:(UIView*)host width:(CGFloat)w {
     __weak OverlayVC* ws = self;
     CGFloat y = 10;
-    NSArray<NSString*>* names = ListConfigs();
-    if (names.count == 0) {
-        UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 30)];
-        l.text = @"No saved configs yet";
-        l.font = [UIFont systemFontOfSize:14];
-        l.textColor = [UIColor colorWithWhite:1 alpha:0.55];
-        [host addSubview:l];
-        y += 34;
-    }
-    for (NSString* n in names) {
-        UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(18, y, w - 28, 34);
-        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-        [b setTitle:n forState:UIControlStateNormal];
-        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [b addAction:[UIAction actionWithHandler:^(UIAction*) {
-            OverlayVC* s = ws; if (!s) return;
-            BOOL ok = LoadConfig(n);
-            [s reloadAll];
-            [s setStatus:ok ? [NSString stringWithFormat:@"loaded %@", n] : @"load failed, file invalid"];
-        }] forControlEvents:UIControlEventTouchUpInside];
-        [host addSubview:b];
-        y += 36;
-    }
-    UITextField* f = [[UITextField alloc] initWithFrame:CGRectMake(12, y + 4, w - 24, 42)];
-    f.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
-    f.layer.cornerRadius = 12;
-    f.layer.borderWidth = 0.5;
-    f.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
-    f.textColor = UIColor.whiteColor;
-    f.font = [UIFont systemFontOfSize:14];
-    f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Config name"
-        attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.45]}];
-    f.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
-    f.leftViewMode = UITextFieldViewModeAlways;
-    f.autocorrectionType = UITextAutocorrectionTypeNo;
-    f.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    f.returnKeyType = UIReturnKeyDone;
-    f.text = _cfgName;
-    f.delegate = self;
-    [f addAction:[UIAction actionWithHandler:^(UIAction* a) { OverlayVC* s = ws; if (s) s->_cfgName = ((UITextField*)a.sender).text ?: @""; }]
-        forControlEvents:UIControlEventEditingChanged];
-    [host addSubview:f];
-    y += 52;
 
-    UIButton* save = [UIButton buttonWithType:UIButtonTypeCustom];
-    save.frame = CGRectMake(12, y, w - 24, 42);
-    save.backgroundColor = Accent();
-    save.layer.cornerRadius = 12;
-    save.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-    [save setTitle:@"Save current" forState:UIControlStateNormal];
-    [save addAction:[UIAction actionWithHandler:^(UIAction*) {
-        OverlayVC* s = ws; if (!s) return;
-        BOOL ok = SaveConfig(s->_cfgName);
-        [s setStatus:ok ? [NSString stringWithFormat:@"saved %@", SafeName(s->_cfgName)]
-                        : @"name must be 1-32 letters, digits, space, - or _"];
-        if (ok) { s->_cfgName = @""; [s reloadAll]; }
-    }] forControlEvents:UIControlEventTouchUpInside];
-    [host addSubview:save];
+    UIView* (^field)(NSString*, NSString*, void (^)(NSString*)) = ^(NSString* placeholder, NSString* text, void (^onChange)(NSString*)) {
+        UITextField* f = [[UITextField alloc] initWithFrame:CGRectMake(12, 0, w - 24, 42)];
+        f.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
+        f.layer.cornerRadius = 12;
+        f.layer.borderWidth = 0.5;
+        f.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        f.textColor = UIColor.whiteColor;
+        f.font = [UIFont systemFontOfSize:14];
+        f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:placeholder
+            attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.45]}];
+        f.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
+        f.leftViewMode = UITextFieldViewModeAlways;
+        f.autocorrectionType = UITextAutocorrectionTypeNo;
+        f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        f.returnKeyType = UIReturnKeyDone;
+        f.text = text;
+        f.delegate = ws;
+        [f addAction:[UIAction actionWithHandler:^(UIAction* a) { onChange(((UITextField*)a.sender).text ?: @""); }]
+            forControlEvents:UIControlEventEditingChanged];
+        return (UIView*)f;
+    };
+
+    UIView* hostField = field(@"Relay host or IP, e.g. 192.168.1.20", _hostField, ^(NSString* t) { ws->_hostField = t; });
+    hostField.frame = CGRectMake(12, y, w - 24, 42);
+    [host addSubview:hostField];
     y += 50;
+
+    UIView* portField = field(@"Port (default 19140)", _portField, ^(NSString* t) { ws->_portField = t; });
+    portField.frame = CGRectMake(12, y, w - 24, 42);
+    [host addSubview:portField];
+    y += 50;
+
+    UIView* tokenField = field(@"Token (printed by the relay on start)", _tokenField, ^(NSString* t) { ws->_tokenField = t; });
+    tokenField.frame = CGRectMake(12, y, w - 24, 42);
+    [host addSubview:tokenField];
+    y += 50;
+
+    UIButton* connect = [UIButton buttonWithType:UIButtonTypeCustom];
+    connect.frame = CGRectMake(12, y, w - 24, 42);
+    connect.backgroundColor = Accent();
+    connect.layer.cornerRadius = 12;
+    connect.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    [connect setTitle:@"Connect" forState:UIControlStateNormal];
+    [connect addAction:[UIAction actionWithHandler:^(UIAction*) {
+        OverlayVC* s = ws; if (!s) return;
+        NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+        [d setObject:s->_hostField forKey:kHost];
+        [d setInteger:s->_portField.integerValue forKey:kPort];
+        [d setObject:s->_tokenField forKey:kToken];
+        gRelay.host = s->_hostField;
+        gRelay.port = s->_portField.integerValue > 0 ? s->_portField.integerValue : 19140;
+        gRelay.token = s->_tokenField;
+        [gRelay start];
+        [s setStatus:@"Connecting…"];
+        [s reloadAll];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [host addSubview:connect];
+    y += 50;
+
+    UILabel* hint = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w - 32, 60)];
+    hint.numberOfLines = 0;
+    hint.font = [UIFont systemFontOfSize:12];
+    hint.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    hint.text = @"Run the relay on your PC, then put its LAN IP, its port (default 19140) and the token it "
+                 "prints on start here. The iPad and the PC need to be on the same network.";
+    [host addSubview:hint];
+    y += 64;
 
     UIButton* prim = [UIButton buttonWithType:UIButtonTypeCustom];
     prim.frame = CGRectMake(0, y, w, 40);
     UILabel* pl = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, 120, 40)];
-    pl.text = @"Primary";
+    pl.text = @"Accent";
     pl.font = [UIFont systemFontOfSize:15];
     pl.textColor = UIColor.whiteColor;
     pl.userInteractionEnabled = NO;
@@ -521,21 +729,21 @@ static const CGFloat kHeaderH = 46;
 - (void)buildCards {
     for (CardView* c in _cards) [c removeFromSuperview];
     [_cards removeAllObjects];
-    NSArray* titles = @[@"Combat", @"Movement", @"Player", @"Render", @"Misc", @"Configs"];
-    NSArray* symbols = @[@"flame", @"figure.walk", @"person", @"eye", @"sparkles", @"folder"];
+    // These titles match the relay's CheatCategory.choiceName values exactly.
+    NSArray* titles = @[@"Combat", @"Movement", @"Player", @"Render", @"Other", @"Connection"];
+    NSArray* symbols = @[@"flame", @"figure.walk", @"person", @"eye", @"sparkles", @"antenna.radiowaves.left.and.right"];
     __weak OverlayVC* ws = self;
     const CGFloat pad = 16, gap = 12;
     for (NSUInteger i = 0; i < titles.count; ++i) {
         __block __weak CardView* weakCard = nil;
         CGFloat (^builder)(UIView*, CGFloat);
         if (i < 5) {
+            NSString* category = titles[i];
             builder = ^CGFloat(UIView* host, CGFloat w) {
-                return BuildModuleRows(host, w, (NSInteger)i,
-                    ^(NSString* s) { [ws setStatus:s]; },
-                    ^{ [weakCard reload]; });
+                return BuildModuleRows(host, w, category, ^{ [weakCard reload]; });
             };
         } else {
-            builder = ^CGFloat(UIView* host, CGFloat w) { return [ws buildConfigs:host width:w]; };
+            builder = ^CGFloat(UIView* host, CGFloat w) { return [ws buildConnection:host width:w]; };
         }
         CardView* c = [[CardView alloc] initWithTitle:titles[i] symbol:symbols[i] width:_colW maxHeight:_maxH builder:builder];
         weakCard = c;
