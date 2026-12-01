@@ -1,4 +1,4 @@
-// GlassClient overlay. Build with the iOS 26 SDK (UIGlassEffect); older OS versions fall back to blur.
+// Glacier Client overlay. Build with the iOS 26 SDK (UIGlassEffect); older OS versions fall back to blur.
 // Layout: one glass card per category, no backing panel, soft colored glows behind the cards.
 #import <UIKit/UIKit.h>
 
@@ -13,11 +13,12 @@ static NSString* const kFabY   = @"gc.fab.y";
 static NSString* const kAccent = @"gc.accent";
 
 static NSArray<UIColor*>* ThemeColors(void) {
-    return @[[UIColor colorWithRed:0.50 green:0.45 blue:1.00 alpha:1],
-             [UIColor colorWithRed:0.35 green:0.70 blue:1.00 alpha:1],
+    // Index 0 is the default accent: blue.
+    return @[[UIColor colorWithRed:0.25 green:0.58 blue:1.00 alpha:1],
+             [UIColor colorWithRed:0.35 green:0.85 blue:1.00 alpha:1],
+             [UIColor colorWithRed:0.50 green:0.45 blue:1.00 alpha:1],
              [UIColor colorWithRed:0.30 green:0.85 blue:0.65 alpha:1],
-             [UIColor colorWithRed:1.00 green:0.50 blue:0.72 alpha:1],
-             [UIColor colorWithRed:1.00 green:0.68 blue:0.30 alpha:1]];
+             [UIColor colorWithRed:1.00 green:0.50 blue:0.72 alpha:1]];
 }
 static NSInteger gAccentIndex = 0;
 static UIColor* Accent(void) { return ThemeColors()[(NSUInteger)gAccentIndex % ThemeColors().count]; }
@@ -45,7 +46,7 @@ static UIVisualEffectView* MakeGlass(CGFloat radius) {
 // ------------------------------------------------------------------ config files
 static NSString* ConfigDir(void) {
     NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString* dir = [docs stringByAppendingPathComponent:@"GlassClient/configs"];
+    NSString* dir = [docs stringByAppendingPathComponent:@"GlacierClient/configs"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
@@ -648,7 +649,7 @@ static void Install(void) {
     gWindow.hidden = NO;
 }
 
-__attribute__((constructor)) static void GlassClientInit(void) {
+__attribute__((constructor)) static void GlacierClientInit(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
                                                     object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification*) { Install(); }];
