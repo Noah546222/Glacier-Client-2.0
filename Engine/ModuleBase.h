@@ -55,7 +55,7 @@ public:
 
     bool ready() const { return Resolver::instance().missing(needs_).empty(); }
 
-    Setting* setting(const std::string& n) {
+    Setting* setting(const std::string& n) const {
         for (auto& s : settings_) if (s->name == n) return s.get();
         return nullptr;
     }
