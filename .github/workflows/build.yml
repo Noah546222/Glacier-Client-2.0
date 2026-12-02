@@ -20,7 +20,15 @@ jobs:
             -miphoneos-version-min=15.0 -dynamiclib \
             -install_name @executable_path/Frameworks/GlacierClient.dylib \
             -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -I. -o out/GlacierClient.dylib Overlay.mm
+            -I. \
+            -o out/GlacierClient.dylib \
+            Overlay.mm \
+            Engine/GameCore.mm \
+            Engine/CombatModules.mm \
+            Engine/RenderModules.mm \
+            Engine/MovementModules.mm \
+            Engine/PlayerModules.mm \
+            Engine/OtherModules.mm
 
       - uses: actions/upload-artifact@v4
         with:
